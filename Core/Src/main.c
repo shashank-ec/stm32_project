@@ -10,8 +10,7 @@
   * All rights reserved.
   *
   * This software is licensed under terms that can be found in the LICENSE file
-  * in the root directory of this software Rtos
-component.
+  * in the root directory of this software component.
   * If no LICENSE file comes with this software, it is provided AS-IS.
   *
   ******************************************************************************
@@ -19,12 +18,12 @@ component.
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "cmsis_os.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <string.h>
-
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -47,12 +46,37 @@ ADC_HandleTypeDef hadc1;
 
 UART_HandleTypeDef huart2;
 
+/* Definitions for defaultTask */
+osThreadId_t defaultTaskHandle;
+const osThreadAttr_t defaultTask_attributes = {
+  .name = "defaultTask",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
 /* USER CODE BEGIN PV */
-static uint32_t last_led_tick = 0;
-static uint32_t last_log_tick = 0;
-static uint8_t alarm_muted = 0;
-static uint8_t prev_btn = GPIO_PIN_SET;
-static char uart_buf[110];
+static volatile uint32_t g_pot_pct = 0;
+
+static osThreadId_t heartbeatHandle;
+static osThreadId_t sensorHandle;
+static osThreadId_t alarmHandle;
+
+static const osThreadAttr_t heartbeat_attr = {
+  .name = "Heartbeat",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t)osPriorityLow
+};
+
+static const osThreadAttr_t sensor_attr = {
+  .name = "SensorMon",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t)osPriorityNormal
+};
+
+static const osThreadAttr_t alarm_attr = {
+  .name = "Alarm",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t)osPriorityAboveNormal
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -60,45 +84,85 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
-/* USER CODE BEGIN PFP */
+void StartDefaultTask(void *argument);
 
+/* USER CODE BEGIN PFP */
+void HeartbeatTask(void *argument);
+void SensorMonitorTask(void *argument);
+void AlarmTask(void *argument);
+void App_RTOS_Init(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static void UART_Print(const char *s)
+static void UART_Print_Raw(const char *s)
 {
-	HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), HAL_MAX_DELAY);
-	}
+  HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), HAL_MAX_DELAY);
+}
 
-	static uint16_t Read_Pot_Raw(void)
-	{
-	    HAL_ADC_Start(&hadc1);
-	    HAL_ADC_PollForConversion(&hadc1, 10);
-	    uint16_t val = (uint16_t)HAL_ADC_GetValue(&hadc1);
-	    HAL_ADC_Stop(&hadc1);
-	    return val;
-	}
+static uint16_t Read_Pot_Raw(void)
+{
+  HAL_ADC_Start(&hadc1);
+  HAL_ADC_PollForConversion(&hadc1, 10);
+  uint16_t val = (uint16_t)HAL_ADC_GetValue(&hadc1);
+  HAL_ADC_Stop(&hadc1);
+  return val;
+}
 
-	/* Intentional blocking alarm pattern (takes 6 x 250 ms = 1500 ms!) */
-	static void Run_Blocking_Alarm(void)
-	{
-	    for (int i = 0; i < 3; i++)
-	    {
-	        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET); // Buzzer ON
-	        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_SET); // RGB_RED ON
-	        HAL_Delay(250);
+void HeartbeatTask(void *argument)
+{
+  for (;;)
+  {
+    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_1); // LED1 blinks smoothly!
+    osDelay(200);
+  }
+}
 
-	        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET); // Buzzer OFF
-	        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET); // RGB_RED OFF
-	        HAL_Delay(250);
-	    }
-	}
+void SensorMonitorTask(void *argument)
+{
+  char buf[96];
+  for (;;)
+  {
+    uint16_t raw = Read_Pot_Raw();
+    g_pot_pct = ((uint32_t)raw * 100u) / 4095u;
+    snprintf(buf, sizeof(buf), "[SENSOR t=%lu ms] Pot: %lu%%\r\n",
+             (unsigned long)osKernelGetTickCount(), (unsigned long)g_pot_pct);
+    UART_Print_Raw(buf);
+    osDelay(250);
+  }
+}
 
-	/* USER CODE BEGIN ... */
-	/* USER CODE END ... */
+void AlarmTask(void *argument)
+{
+  for (;;)
+  {
+    if (g_pot_pct > 70u)
+    {
+      UART_Print_Raw("[ALARM] Siren Active: BEEP-BEEP-BEEP!\r\n");
+      for (int i = 0; i < 3; i++)
+      {
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_SET);
+        osDelay(250); // Yields CPU to SensorTask and HeartbeatTask!
 
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET);
+        osDelay(250);
+      }
+    }
+    else
+    {
+      osDelay(100);
+    }
+  }
+}
 
+void App_RTOS_Init(void)
+{
+  heartbeatHandle = osThreadNew(HeartbeatTask, NULL, &heartbeat_attr);
+  sensorHandle    = osThreadNew(SensorMonitorTask, NULL, &sensor_attr);
+  alarmHandle     = osThreadNew(AlarmTask, NULL, &alarm_attr);
+}
 /* USER CODE END 0 */
 
 /**
@@ -133,65 +197,55 @@ int main(void)
   MX_USART2_UART_Init();
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
-  /* USER CODE BEGIN 2 */
-    UART_Print("\r\n========================================================\r\n");
-    UART_Print(" TCE PHASE 4 DAY 2- MILESTONE 1: BARE-METAL BASELINE \r\n");
-    UART_Print(" Turn Pot (PA0) > 70% to observe HAL_Delay() Freeze Bug \r\n");
-    UART_Print("========================================================\r\n\r\n");
-    /* USER CODE END 2 */
-
+  UART_Print_Raw("\r\n========================================================\r\n");
+  UART_Print_Raw(" TCE PHASE 4 DAY 2- MILESTONE 2: FREERTOS MULTITASKING \r\n");
+  UART_Print_Raw("========================================================\r\n\r\n");
   /* USER CODE END 2 */
+
+  /* Init scheduler */
+  osKernelInitialize();
+
+  /* USER CODE BEGIN RTOS_MUTEX */
+  /* add mutexes, ... */
+  /* USER CODE END RTOS_MUTEX */
+
+  /* USER CODE BEGIN RTOS_SEMAPHORES */
+  /* add semaphores, ... */
+  /* USER CODE END RTOS_SEMAPHORES */
+
+  /* USER CODE BEGIN RTOS_TIMERS */
+  /* start timers, add new ones, ... */
+  /* USER CODE END RTOS_TIMERS */
+
+  /* USER CODE BEGIN RTOS_QUEUES */
+  /* add queues, ... */
+  /* USER CODE END RTOS_QUEUES */
+
+  /* Create the thread(s) */
+  /* creation of defaultTask */
+  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+
+  /* USER CODE BEGIN RTOS_THREADS */
+  App_RTOS_Init();
+  /* USER CODE END RTOS_THREADS */
+
+  /* USER CODE BEGIN RTOS_EVENTS */
+  /* add events, ... */
+  /* USER CODE END RTOS_EVENTS */
+
+  /* Start scheduler */
+  osKernelStart();
+
+  /* We should never get here as control is now taken by the scheduler */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-
+  while (1)
+  {
     /* USER CODE END WHILE */
-	  /* USER CODE BEGIN WHILE */
-	    while (1)
-	    {
-	      uint32_t now = HAL_GetTick();
-
-	      /* 1. Poll B1 (PC13) to toggle mute */
-	      uint8_t btn = HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13);
-	      if (btn == GPIO_PIN_RESET && prev_btn == GPIO_PIN_SET)
-	      {
-	        alarm_muted ^= 1u;
-	        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, alarm_muted ? GPIO_PIN_SET : GPIO_PIN_RESET);
-	        UART_Print(alarm_muted ? "[BTN] Alarm MUTED!\r\n" : "[BTN] Alarm UNMUTED!\r\n");
-	      }
-	      prev_btn = btn;
-
-	      /* 2. Heartbeat LED1 (PA1) should toggle cleanly every 200 ms */
-	      if ((now - last_led_tick) >= 200u)
-	      {
-	        last_led_tick = now;
-	        HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_1);
-	      }
-
-	      /* 3. Read Potentiometer & Log every 500 ms */
-	      if ((now - last_log_tick) >= 500u)
-	      {
-	        last_log_tick = now;
-	        uint16_t raw = Read_Pot_Raw();
-	        uint32_t pct = ((uint32_t)raw * 100u) / 4095u;
-	        snprintf(uart_buf, sizeof(uart_buf), "[BAREMETAL t=%lu ms] Pot: %lu%% | Muted: %u\r\n",
-	                 (unsigned long)now, (unsigned long)pct, alarm_muted);
-	        UART_Print(uart_buf);
-
-	        if ((pct > 70u) && (!alarm_muted))
-	        {
-	          UART_Print("[ALARM] Triggered! Notice LED1 & Button FREEZE for 1.5s...\r\n");
-	          Run_Blocking_Alarm(); // <--- BLOCKS EVERYTHING FOR 1500 ms!
-	        }
-	      }
-	      /* USER CODE END WHILE */
-
-	      /* USER CODE BEGIN 3 */
-	    }
-	    /* USER CODE END 3 */
 
     /* USER CODE BEGIN 3 */
-
+  }
   /* USER CODE END 3 */
 }
 
@@ -352,7 +406,7 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pin : PC13 */
   GPIO_InitStruct.Pin = GPIO_PIN_13;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
@@ -370,6 +424,10 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
   /* USER CODE END MX_GPIO_Init_2 */
@@ -378,6 +436,46 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 
 /* USER CODE END 4 */
+
+/* USER CODE BEGIN Header_StartDefaultTask */
+/**
+  * @brief  Function implementing the defaultTask thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_StartDefaultTask */
+void StartDefaultTask(void *argument)
+{
+  /* USER CODE BEGIN 5 */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1000);
+  }
+  /* USER CODE END 5 */
+}
+
+/**
+  * @brief  Period elapsed callback in non blocking mode
+  * @note   This function is called  when TIM11 interrupt took place, inside
+  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+  * a global variable "uwTick" used as application time base.
+  * @param  htim : TIM handle
+  * @retval None
+  */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  /* USER CODE BEGIN Callback 0 */
+
+  /* USER CODE END Callback 0 */
+  if (htim->Instance == TIM11)
+  {
+    HAL_IncTick();
+  }
+  /* USER CODE BEGIN Callback 1 */
+
+  /* USER CODE END Callback 1 */
+}
 
 /**
   * @brief  This function is executed in case of error occurrence.
