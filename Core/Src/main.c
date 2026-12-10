@@ -28,6 +28,13 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+/* USER CODE BEGIN PTD */
+typedef struct {
+  uint16_t adc_raw;
+  uint8_t  pot_pct;
+  uint32_t timestamp_ms;
+} SensorMsg_t;
+/* USER CODE END PTD */
 
 /* USER CODE END PTD */
 
@@ -54,29 +61,13 @@ const osThreadAttr_t defaultTask_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* USER CODE BEGIN PV */
-static volatile uint32_t g_pot_pct = 0;
-
-static osThreadId_t heartbeatHandle;
-static osThreadId_t sensorHandle;
-static osThreadId_t alarmHandle;
-
-static const osThreadAttr_t heartbeat_attr = {
-  .name = "Heartbeat",
-  .stack_size = 256 * 4,
-  .priority = (osPriority_t)osPriorityLow
-};
-
-static const osThreadAttr_t sensor_attr = {
-  .name = "SensorMon",
-  .stack_size = 512 * 4,
-  .priority = (osPriority_t)osPriorityNormal
-};
-
-static const osThreadAttr_t alarm_attr = {
-  .name = "Alarm",
-  .stack_size = 512 * 4,
-  .priority = (osPriority_t)osPriorityAboveNormal
-};
+/* USER CODE BEGIN PV */
+static osThreadId_t       heartbeatHandle;
+static osThreadId_t       sensorHandle;
+static osThreadId_t       telemetryAlarmHandle;
+static osMessageQueueId_t sensorQueueHandle;
+static osMutexId_t        uartMutexHandle;
+/* USER CODE END PV */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -87,17 +78,42 @@ static void MX_ADC1_Init(void);
 void StartDefaultTask(void *argument);
 
 /* USER CODE BEGIN PFP */
+/* USER CODE BEGIN PFP */
+static const osThreadAttr_t heartbeat_attr = {
+  .name = "Heartbeat", .stack_size = 256 * 4, .priority = (osPriority_t)osPriorityLow
+};
+static const osThreadAttr_t sensor_attr = {
+  .name = "SensorProd", .stack_size = 512 * 4, .priority = (osPriority_t)osPriorityNormal
+};
+static const osThreadAttr_t telem_attr = {
+  .name = "TelemCons", .stack_size = 512 * 4, .priority = (osPriority_t)osPriorityAboveNormal
+};
+static const osMutexAttr_t uartMutex_attr = {
+  .name = "uartMutex",
+  .attr_bits = osMutexPrioInherit
+};
+
 void HeartbeatTask(void *argument);
-void SensorMonitorTask(void *argument);
-void AlarmTask(void *argument);
+void SensorProducerTask(void *argument);
+void TelemetryAlarmTask(void *argument);
 void App_RTOS_Init(void);
+/* USER CODE END PFP */
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static void UART_Print_Raw(const char *s)
+/* USER CODE BEGIN 0 */
+static void UART_Print_Safe(const char *s)
 {
-  HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), HAL_MAX_DELAY);
+  /* Works both before osKernelStart() and safely inside RTOS tasks */
+  if ((osKernelGetState() == osKernelRunning) && (uartMutexHandle != NULL)) {
+    if (osMutexAcquire(uartMutexHandle, osWaitForever) == osOK) {
+      HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), HAL_MAX_DELAY);
+      osMutexRelease(uartMutexHandle);
+    }
+  } else {
+    HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), HAL_MAX_DELAY);
+  }
 }
 
 static uint16_t Read_Pot_Raw(void)
@@ -113,58 +129,66 @@ void HeartbeatTask(void *argument)
 {
   for (;;)
   {
-    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_1); // LED1 blinks smoothly!
+    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_1);
     osDelay(200);
   }
 }
 
-void SensorMonitorTask(void *argument)
+void SensorProducerTask(void *argument)
 {
-  char buf[96];
+  SensorMsg_t msg;
   for (;;)
   {
-    uint16_t raw = Read_Pot_Raw();
-    g_pot_pct = ((uint32_t)raw * 100u) / 4095u;
-    snprintf(buf, sizeof(buf), "[SENSOR t=%lu ms] Pot: %lu%%\r\n",
-             (unsigned long)osKernelGetTickCount(), (unsigned long)g_pot_pct);
-    UART_Print_Raw(buf);
+    msg.adc_raw      = Read_Pot_Raw();
+    msg.pot_pct      = (uint8_t)(((uint32_t)msg.adc_raw * 100u) / 4095u);
+    msg.timestamp_ms = osKernelGetTickCount();
+
+    /* Send snapshot safely into FIFO Queue */
+    osMessageQueuePut(sensorQueueHandle, &msg, 0, 10);
     osDelay(250);
   }
 }
 
-void AlarmTask(void *argument)
+void TelemetryAlarmTask(void *argument)
 {
+  SensorMsg_t rx;
+  char buf[128];
   for (;;)
   {
-    if (g_pot_pct > 70u)
+    /* Sleep at 0% CPU until SensorProducerTask pushes a packet! */
+    if (osMessageQueueGet(sensorQueueHandle, &rx, NULL, osWaitForever) == osOK)
     {
-      UART_Print_Raw("[ALARM] Siren Active: BEEP-BEEP-BEEP!\r\n");
-      for (int i = 0; i < 3; i++)
+      uint32_t free_stk = osThreadGetStackSpace(telemetryAlarmHandle);
+      snprintf(buf, sizeof(buf),
+               "[QUEUE RX t=%lu ms] ADC=%4u | Pot=%3u%% | StackFree=%lu B\r\n",
+               (unsigned long)rx.timestamp_ms,
+               rx.adc_raw,
+               rx.pot_pct,
+               (unsigned long)free_stk);
+      UART_Print_Safe(buf);
+
+      if (rx.pot_pct > 70u)
       {
+        UART_Print_Safe("[ALARM] Threshold > 70%! Pulsing Buzzer + RGB_RED...\r\n");
         HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
         HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_SET);
-        osDelay(250); // Yields CPU to SensorTask and HeartbeatTask!
-
+        osDelay(120);
         HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
         HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET);
-        osDelay(250);
       }
-    }
-    else
-    {
-      osDelay(100);
     }
   }
 }
 
 void App_RTOS_Init(void)
 {
-  heartbeatHandle = osThreadNew(HeartbeatTask, NULL, &heartbeat_attr);
-  sensorHandle    = osThreadNew(SensorMonitorTask, NULL, &sensor_attr);
-  alarmHandle     = osThreadNew(AlarmTask, NULL, &alarm_attr);
+  uartMutexHandle      = osMutexNew(&uartMutex_attr);
+  sensorQueueHandle    = osMessageQueueNew(4, sizeof(SensorMsg_t), NULL);
+  heartbeatHandle      = osThreadNew(HeartbeatTask, NULL, &heartbeat_attr);
+  sensorHandle         = osThreadNew(SensorProducerTask, NULL, &sensor_attr);
+  telemetryAlarmHandle = osThreadNew(TelemetryAlarmTask, NULL, &telem_attr);
 }
 /* USER CODE END 0 */
-
 /**
   * @brief  The application entry point.
   * @retval int
@@ -197,11 +221,11 @@ int main(void)
   MX_USART2_UART_Init();
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
-  UART_Print_Raw("\r\n========================================================\r\n");
-  UART_Print_Raw(" TCE PHASE 4 DAY 2- MILESTONE 2: FREERTOS MULTITASKING \r\n");
-  UART_Print_Raw("========================================================\r\n\r\n");
-  /* USER CODE END 2 */
-
+  /* USER CODE BEGIN 2 */
+  UART_Print_Safe("\r\n========================================================\r\n");
+  UART_Print_Safe(" TCE PHASE 4 DAY 2- MILESTONE 2: FREERTOS MULTITASKING \r\n");
+  UART_Print_Safe("========================================================\r\n\r\n");
+    /* USER CODE END 2 */
   /* Init scheduler */
   osKernelInitialize();
 
