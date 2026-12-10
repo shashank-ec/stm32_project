@@ -28,14 +28,11 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-/* USER CODE BEGIN PTD */
 typedef struct {
   uint16_t adc_raw;
   uint8_t  pot_pct;
   uint32_t timestamp_ms;
 } SensorMsg_t;
-/* USER CODE END PTD */
-
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -61,13 +58,16 @@ const osThreadAttr_t defaultTask_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* USER CODE BEGIN PV */
-/* USER CODE BEGIN PV */
 static osThreadId_t       heartbeatHandle;
 static osThreadId_t       sensorHandle;
 static osThreadId_t       telemetryAlarmHandle;
 static osMessageQueueId_t sensorQueueHandle;
 static osMutexId_t        uartMutexHandle;
-/* USER CODE END PV */
+
+/* Milestone 4: Emergency Stop Handles & Mute Flag */
+static osSemaphoreId_t    estopSemHandle;
+static osThreadId_t       emergencyHandle;
+static volatile uint8_t   g_system_muted = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -78,7 +78,6 @@ static void MX_ADC1_Init(void);
 void StartDefaultTask(void *argument);
 
 /* USER CODE BEGIN PFP */
-/* USER CODE BEGIN PFP */
 static const osThreadAttr_t heartbeat_attr = {
   .name = "Heartbeat", .stack_size = 256 * 4, .priority = (osPriority_t)osPriorityLow
 };
@@ -88,6 +87,9 @@ static const osThreadAttr_t sensor_attr = {
 static const osThreadAttr_t telem_attr = {
   .name = "TelemCons", .stack_size = 512 * 4, .priority = (osPriority_t)osPriorityAboveNormal
 };
+static const osThreadAttr_t emergency_attr = {
+  .name = "Emergency", .stack_size = 512 * 4, .priority = (osPriority_t)osPriorityHigh
+};
 static const osMutexAttr_t uartMutex_attr = {
   .name = "uartMutex",
   .attr_bits = osMutexPrioInherit
@@ -96,12 +98,11 @@ static const osMutexAttr_t uartMutex_attr = {
 void HeartbeatTask(void *argument);
 void SensorProducerTask(void *argument);
 void TelemetryAlarmTask(void *argument);
+void EmergencyTask(void *argument);
 void App_RTOS_Init(void);
-/* USER CODE END PFP */
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
-/* USER CODE BEGIN 0 */
 /* USER CODE BEGIN 0 */
 static void UART_Print_Safe(const char *s)
 {
@@ -149,13 +150,44 @@ void SensorProducerTask(void *argument)
   }
 }
 
+void EmergencyTask(void *argument)
+{
+  uint32_t last_isr_tick = 0;
+  for (;;)
+  {
+    /* Blocked indefinitely at 0% CPU until EXTI13 releases semaphore */
+    if (osSemaphoreAcquire(estopSemHandle, osWaitForever) == osOK)
+    {
+      uint32_t now = osKernelGetTickCount();
+      if ((now - last_isr_tick) >= 150u) // Software anti-bounce guard
+      {
+        last_isr_tick = now;
+        g_system_muted ^= 1u;
+
+        if (g_system_muted)
+        {
+          /* Immediate Fail-Safe Output Cut */
+          HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET); // Buzzer OFF
+          HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET); // RGB_RED OFF
+          HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);   // LED4 ON = Muted
+          UART_Print_Safe("[E-STOP TASK] Semaphore Received! Outputs LOCKED SAFE.\r\n");
+        }
+        else
+        {
+          HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET); // LED4 OFF
+          UART_Print_Safe("[E-STOP TASK] System ARMED / Resumed.\r\n");
+        }
+      }
+    }
+  }
+}
+
 void TelemetryAlarmTask(void *argument)
 {
   SensorMsg_t rx;
   char buf[128];
   for (;;)
   {
-    /* Sleep at 0% CPU until SensorProducerTask pushes a packet! */
     if (osMessageQueueGet(sensorQueueHandle, &rx, NULL, osWaitForever) == osOK)
     {
       uint32_t free_stk = osThreadGetStackSpace(telemetryAlarmHandle);
@@ -167,7 +199,7 @@ void TelemetryAlarmTask(void *argument)
                (unsigned long)free_stk);
       UART_Print_Safe(buf);
 
-      if (rx.pot_pct > 70u)
+      if ((rx.pot_pct > 70u) && (!g_system_muted))
       {
         UART_Print_Safe("[ALARM] Threshold > 70%! Pulsing Buzzer + RGB_RED...\r\n");
         HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
@@ -183,12 +215,15 @@ void TelemetryAlarmTask(void *argument)
 void App_RTOS_Init(void)
 {
   uartMutexHandle      = osMutexNew(&uartMutex_attr);
+  estopSemHandle       = osSemaphoreNew(1, 0, NULL); // Binary semaphore, initially empty
   sensorQueueHandle    = osMessageQueueNew(4, sizeof(SensorMsg_t), NULL);
   heartbeatHandle      = osThreadNew(HeartbeatTask, NULL, &heartbeat_attr);
   sensorHandle         = osThreadNew(SensorProducerTask, NULL, &sensor_attr);
   telemetryAlarmHandle = osThreadNew(TelemetryAlarmTask, NULL, &telem_attr);
+  emergencyHandle      = osThreadNew(EmergencyTask, NULL, &emergency_attr);
 }
 /* USER CODE END 0 */
+
 /**
   * @brief  The application entry point.
   * @retval int
@@ -221,11 +256,11 @@ int main(void)
   MX_USART2_UART_Init();
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
-  /* USER CODE BEGIN 2 */
   UART_Print_Safe("\r\n========================================================\r\n");
-  UART_Print_Safe(" TCE PHASE 4 DAY 2- MILESTONE 2: FREERTOS MULTITASKING \r\n");
+  UART_Print_Safe(" TCE PHASE 4 DAY 2 - MILESTONE 4: E-STOP & MULTITASKING \r\n");
   UART_Print_Safe("========================================================\r\n\r\n");
-    /* USER CODE END 2 */
+  /* USER CODE END 2 */
+
   /* Init scheduler */
   osKernelInitialize();
 
@@ -458,7 +493,13 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if ((GPIO_Pin == GPIO_PIN_13) && (estopSemHandle != NULL))
+  {
+    osSemaphoreRelease(estopSemHandle);
+  }
+}
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
